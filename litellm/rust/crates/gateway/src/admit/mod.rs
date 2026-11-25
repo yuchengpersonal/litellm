@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     AppState, Gateway, StoredConfig,
-    callbacks::parallel_request_limiter,
+    callbacks::{budgets, parallel_request_limiter},
     host::{self, NativeHost, NativeRows},
     middleware::request_allowlist,
 };
@@ -188,6 +188,26 @@ impl Admit {
         (!allowed).then(|| Reason::new(Refused::Credential, "models"))
     }
 
+    /// A caller with a budget holds what the call may cost before it runs, and only a
+    /// `/v1/messages` call the gateway prices as Python does is held natively, so any other goes
+    /// to Python.
+    fn budget_hold(
+        &self,
+        caller: &Authenticated<NativeRows>,
+        path: &str,
+        fields: &Fields,
+    ) -> Option<Reason> {
+        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
+            return None;
+        }
+        let held = path == checks::MESSAGES
+            && fields
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|model| self.host.prices().holds(model, fields));
+        (!held).then(|| Reason::new(Refused::Body, "budget_hold"))
+    }
+
     /// The body is read only for a request that passes every other check, and parsed once: an
     /// admitted request carries it parsed, as the [`JsonObject`] the route takes. A refused request
     /// keeps the bytes the client sent. Either carries the authentication `admit` ran, so the
@@ -241,6 +261,7 @@ impl Admit {
         let over_its_caller = authenticated.as_ref().ok().and_then(|caller| {
             self.model_access(caller, &fields)
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
+                .or_else(|| self.budget_hold(caller, parts.uri.path(), &fields))
         });
         if let Some(reason) = over_its_caller {
             return Err(refused(parts, body, reason));
@@ -435,5 +456,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, sent);
+    }
+
+    fn budgeted() -> Authenticated<NativeRows> {
+        use litellm_gateway_auth_core::{
+            Belongs, Caller, Credential,
+            record::{Budget, EndUserRecord},
+        };
+
+        Authenticated::from(Caller {
+            credential: Credential::Key {
+                key: host::Key::stored("hash", None).with_budget(Budget {
+                    max: Some(10.0),
+                    spend: 0.0,
+                }),
+            },
+            belongs: Belongs::nobody(),
+            end_user: EndUserRecord::default(),
+        })
+    }
+
+    async fn holding_one_model() -> Admit {
+        let config = "model_list:\n  - model_name: held-model\n    litellm_params:\n      model: anthropic/held-model\n      api_key: provider-key\n";
+        let prices = Arc::new(host::HoldPrices::of(config).await);
+        Admit {
+            host: NativeHost::default().with_prices(prices),
+            ..Admit::over(&Config::default(), Vec::new())
+        }
+    }
+
+    fn sent(model: &str) -> Fields {
+        let Value::Object(fields) = json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Say hi"}]})
+        else {
+            unreachable!()
+        };
+        fields
+    }
+
+    #[rstest]
+    #[case::a_call_it_holds(budgeted(), "/v1/messages", "held-model", None)]
+    #[case::a_model_it_does_not_hold(budgeted(), "/v1/messages", "claude", Some("budget_hold"))]
+    #[case::another_route(budgeted(), "/v1/ocr", "held-model", Some("budget_hold"))]
+    #[case::a_caller_with_no_budget(crate::test_support::master(), "/v1/messages", "claude", None)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_budgeted_call_the_gateway_does_not_hold_goes_to_python(
+        #[case] caller: Authenticated<NativeRows>,
+        #[case] path: &str,
+        #[case] model: &str,
+        #[case] over: Option<&str>,
+    ) {
+        let admit = holding_one_model().await;
+
+        let reason = admit.budget_hold(&caller, path, &sent(model));
+
+        assert_eq!(
+            reason.map(|reason| (reason.why, reason.over.to_string())),
+            over.map(|over| (Refused::Body, over.to_owned()))
+        );
     }
 }

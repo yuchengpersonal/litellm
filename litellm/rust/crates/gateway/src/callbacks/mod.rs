@@ -5,14 +5,8 @@
 //! through [`fields`]. [`Point`] names each hook the gateway runs and how it ends, and a hook it does not run
 //! yet is never told.
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the budgets callback that reserves against these lands next"
-    )
-)]
-mod budgets;
+pub mod budget_reservation;
+pub(crate) mod budgets;
 mod fields;
 pub mod hosted;
 pub mod model_capacity;
@@ -212,11 +206,14 @@ pub struct Call {
 }
 
 /// The exception Python raises for `abort`: its `ProxyRateLimitError` for a limiter's refusal,
-/// with the headers in the order the limiter lists them, and the abort's own status and words
-/// for any other.
+/// with the headers in the order the limiter lists them, its budget error for a refused
+/// reservation, and the abort's own status and words for any other.
 fn refusal(abort: Abort) -> Refusal {
     if let Some(limited) = parallel_request_limiter::rate_limited(&abort) {
         return limited.into();
+    }
+    if let Some(refused) = budget_reservation::refusal(&abort) {
+        return refused;
     }
     Refusal {
         headers: abort.headers.into_iter().collect(),
